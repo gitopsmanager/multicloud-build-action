@@ -1,8 +1,9 @@
 # action.yml
 name: Multicloud Build (composite)
 description: >
-  Build and push Docker images to AWS ECR or Azure ACR using Docker/BuildKit.
-  Supports AKS Workload Identity, Azure MSI/client secret, and EKS Pod Identity or static keys.
+  Build and push Docker images to AWS ECR, Azure ACR or Google Artifact Registry using Docker/BuildKit,
+  or write them to files. Supports GitHub OIDC, AKS Workload Identity, Azure MSI/client secret,
+  EKS Pod Identity or static keys, and GKE Workload Identity.
   Loads registries from inputs, optional BuildKit caching, and ECR repo auto-create.
 
 author: GitOps Manager, S.L.
@@ -41,17 +42,28 @@ inputs:
     required: false
     default: ""
   aws_registry:
-    description: "AWS ECR registry URL (required if push=aws or both)"
+    description: "AWS ECR registry URL (required if push=aws)"
     required: false
     type: string
   azure_registry:
-    description: "Azure ACR registry URL (required if push=azure or both)"
+    description: "Azure ACR registry URL (required if push=azure)"
+    required: false
+    type: string
+  gcp_registry:
+    description: "Google Artifact Registry repository, as <location>-docker.pkg.dev/<project>/<repository> (required if push=gcp). The repository must exist; images in it are created on first push."
     required: false
     type: string
   push:
-    description: "Where to push the image (aws | azure | both | none)"
+    description: >-
+      Where the image goes: aws | azure | gcp | both | all | none | file.
+      both and all mean the same: every registry given (aws_registry, azure_registry, gcp_registry), at least one.
+      none builds without pushing. file writes each image to <output_dir>/<image name>.tar and pushes nothing.
     required: false
     default: "both"
+  output_dir:
+    description: "push=file only: the folder the image files are written to, full path or relative to $GITHUB_WORKSPACE."
+    required: false
+    default: "image-out"
   buildkit_cache_mode:
     description: "BuildKit cache mode (min|max|none). Caches only to the current cloud."
     required: false
@@ -115,6 +127,22 @@ inputs:
     required: false
     default: "api://AzureADTokenExchange"
 
+  # Google Cloud has no stored-key path here on purpose: GitHub OIDC when the
+  # provider below is given, otherwise the runner's own identity from the
+  # metadata server (GKE Workload Identity, or a VM's service account).
+  gcp_ar_oidc_workload_identity_provider:
+    description: "Workload Identity Federation provider that trusts this repository, as projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>. Set it and Artifact Registry auth uses GitHub OIDC."
+    required: false
+    default: ""
+  gcp_ar_oidc_service_account:
+    description: "Email of the service account to act as after the exchange, with Artifact Registry Writer on gcp_registry. Empty: the federated identity itself is used, and it needs that role directly."
+    required: false
+    default: ""
+  gcp_ar_oidc_audience:
+    description: "Audience requested for the GitHub token on the Artifact Registry exchange. Empty: https://iam.googleapis.com/<provider>, which is what a provider expects unless it lists other audiences."
+    required: false
+    default: ""
+
   # Azure credentials (used if not on AKS WI/MSI)
   azure_client_id:
     description: "Azure App/Identity client ID"
@@ -138,6 +166,17 @@ inputs:
     description: "AWS secret access key"
     required: false
     default: ""
+
+outputs:
+  image_tag:
+    description: "The tag every image got: the run ID. inputs.tag, when given, is a second tag on the same image."
+    value: ${{ steps.bakefile.outputs.image_tag }}
+  images:
+    description: 'JSON array, one entry per image: {"image_name", "tags": [every reference built], "file": the image file (push=file only)}.'
+    value: ${{ steps.bakefile.outputs.images }}
+  output_dir:
+    description: "push=file only: the folder the image files were written to, relative to $GITHUB_WORKSPACE."
+    value: ${{ steps.bakefile.outputs.output_dir }}
 
 runs:
   using: composite
@@ -206,16 +245,27 @@ runs:
       env:
         AWS_REGISTRY: ${{ inputs.aws_registry }}
         AZURE_REGISTRY: ${{ inputs.azure_registry }}
-        PUSH_TARGET: ${{ inputs.push }}   # expect aws | azure | both | none
+        GCP_REGISTRY: ${{ inputs.gcp_registry }}
+        PUSH_TARGET: ${{ inputs.push }}   # expect aws | azure | gcp | both | all | none | file
       with:
         script: |
 
           const aws = (process.env.AWS_REGISTRY || '').trim();
           const azure = (process.env.AZURE_REGISTRY || '').trim();
-          const push = (process.env.PUSH_TARGET || 'none').toLowerCase();
+          // No scheme and no trailing slash: it is used as an image prefix.
+          const gcp = (process.env.GCP_REGISTRY || '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+          const push = (process.env.PUSH_TARGET || 'none').trim().toLowerCase();
 
           core.setOutput('aws_registry', aws);
           core.setOutput('azure_registry', azure);
+          core.setOutput('gcp_registry', gcp);
+          // docker login takes the host alone: europe-west1-docker.pkg.dev
+          core.setOutput('gcp_registry_host', gcp.split('/')[0]);
+
+          // Which registries this run pushes to. Every later step reads these
+          // three, never inputs.push, so "both" and "all" are decided once.
+          const to = { aws: false, azure: false, gcp: false };
+          let file = false;
 
           switch (push) {
             case 'aws':
@@ -223,31 +273,60 @@ runs:
                 core.setFailed("push=aws requested but aws_registry input was not provided");
                 process.exit(1);
               }
+              to.aws = true;
               break;
             case 'azure':
               if (!azure) {
                 core.setFailed("push=azure requested but azure_registry input was not provided");
                 process.exit(1);
               }
+              to.azure = true;
+              break;
+            case 'gcp':
+              if (!gcp) {
+                core.setFailed("push=gcp requested but gcp_registry input was not provided");
+                process.exit(1);
+              }
+              to.gcp = true;
               break;
             case 'both':
-              if (!aws || !azure) {
-                core.setFailed("push=both requested but aws_registry and/or azure_registry inputs are missing");
+            case 'all':
+              // Every registry given. "both" dates from when there were two.
+              to.aws = !!aws; to.azure = !!azure; to.gcp = !!gcp;
+              if (!to.aws && !to.azure && !to.gcp) {
+                core.setFailed(`push=${push} requested but none of aws_registry, azure_registry and gcp_registry was provided`);
                 process.exit(1);
               }
               break;
             case 'none':
               core.info("push=none → no registry validation required");
               break;
+            case 'file':
+              core.info("push=file → images are written to files; no registry is used");
+              file = true;
+              break;
             default:
-              core.setFailed(`Invalid push value: ${push}. Expected aws|azure|both|none.`);
+              core.setFailed(`Invalid push value: ${push}. Expected aws|azure|gcp|both|all|none|file.`);
               process.exit(1);
           }
+
+          if (to.gcp && gcp.split('/').length !== 3) {
+            core.setFailed(`gcp_registry must be <location>-docker.pkg.dev/<project>/<repository>, got: ${gcp}`);
+            process.exit(1);
+          }
+
+          const targets = Object.keys(to).filter(k => to[k]);
+          core.info(`Pushing to: ${targets.length ? targets.join(', ') : (file ? 'files' : 'nowhere')}`);
+          core.setOutput('push_aws',   String(to.aws));
+          core.setOutput('push_azure', String(to.azure));
+          core.setOutput('push_gcp',   String(to.gcp));
+          core.setOutput('push_registry', String(targets.length > 0));
+          core.setOutput('push_file',  String(file));
 
 
 
     - name: 🔐 ACR login via REST (WI → MSI → secret; no az)
-      if: ${{ inputs.push == 'azure' || inputs.push == 'both' }}
+      if: ${{ steps.env.outputs.push_azure == 'true' }}
       uses: actions/github-script@v9
       env:
         # Your registry host, e.g. "af7gitops.azurecr.io"
@@ -441,7 +520,7 @@ runs:
     # ── Derive AWS account & region from your registry host ───────────────────────
     - name: Derive AWS account/region from registry
       id: awsreg
-      if: ${{ inputs.push == 'aws' || inputs.push == 'both' }}
+      if: ${{ steps.env.outputs.push_aws == 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -454,7 +533,7 @@ runs:
 
 
     - name: Set AWS credentials (with diagnostics)
-      if: ${{ inputs.push == 'aws' || inputs.push == 'both' }}
+      if: ${{ steps.env.outputs.push_aws == 'true' }}
       uses: actions/github-script@v9
       env:
         NO_PROXY: 169.254.170.23,169.254.169.254
@@ -764,7 +843,7 @@ runs:
           core.setOutput('count', String(items.length));
 
     - name: Ensure ECR repositories exist
-      if: ${{ inputs.push == 'aws' || inputs.push == 'both' }}
+      if: ${{ steps.env.outputs.push_aws == 'true' }}
       uses: actions/github-script@v9
       env:
         AWS_REGION: ${{ steps.awsreg.outputs.region }}
@@ -866,10 +945,163 @@ runs:
 
 
     - name: 🔐 ECR login
-      if: ${{ inputs.push == 'aws' || inputs.push == 'both' }}
+      if: ${{ steps.env.outputs.push_aws == 'true' }}
       uses: docker/login-action@v4
       with:
         registry: ${{ steps.env.outputs.aws_registry }}
+
+
+    # ── Google Artifact Registry ──────────────────────────────────────────────
+    # Two sources, in order, and never a stored key:
+    #   0) GitHub OIDC, when gcp_ar_oidc_workload_identity_provider is given.
+    #      Works from any runner, a GitHub-hosted one included.
+    #   1) The metadata server: GKE Workload Identity, or a VM's own service
+    #      account, on a self-hosted runner in Google Cloud.
+    # As for AWS and Azure, naming the OIDC identity is the switch and a failed
+    # exchange is fatal: it never falls through to the runner's own identity.
+    - name: 🔐 Artifact Registry login via REST (OIDC → metadata server; no gcloud)
+      if: ${{ steps.env.outputs.push_gcp == 'true' }}
+      uses: actions/github-script@v9
+      env:
+        GCP_REGISTRY_HOST: ${{ steps.env.outputs.gcp_registry_host }}
+        GCP_AR_OIDC_PROVIDER:        ${{ inputs.gcp_ar_oidc_workload_identity_provider }}
+        GCP_AR_OIDC_SERVICE_ACCOUNT: ${{ inputs.gcp_ar_oidc_service_account }}
+        GCP_AR_OIDC_AUDIENCE:        ${{ inputs.gcp_ar_oidc_audience }}
+        NO_PROXY: 169.254.169.254,metadata.google.internal
+      with:
+        script: |
+          const fetch = global.fetch;
+          const { spawnSync } = require('child_process');
+
+          const HOST = (process.env.GCP_REGISTRY_HOST || '').trim();
+          if (!HOST) throw new Error('gcp_registry missing');
+          const SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
+
+          async function tryFetch(url, opts = {}, timeoutMs = 10000) {
+            const ac = new AbortController();
+            const t = setTimeout(() => ac.abort(), timeoutMs);
+            try { return await fetch(url, { ...opts, signal: ac.signal }); }
+            catch (e) { return { _err: String(e) }; }
+            finally { clearTimeout(t); }
+          }
+          async function postJson(url, payload, headers = {}) {
+            const r = await tryFetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...headers },
+              body: JSON.stringify(payload),
+            });
+            if (r._err) throw new Error(`${url} unreachable: ${r._err}`);
+            const text = await r.text();
+            if (!r.ok) throw new Error(`HTTP ${r.status} ${url}: ${text.slice(0, 2000)}`);
+            return JSON.parse(text);
+          }
+
+          let accessToken = null;
+          let source = '';
+
+          // --- 0) GitHub OIDC (Workload Identity Federation) ---
+          const provider = (process.env.GCP_AR_OIDC_PROVIDER || '').trim()
+            .replace(/^https:\/\/iam\.googleapis\.com\//, '').replace(/^\/\/iam\.googleapis\.com\//, '');
+          const serviceAccount = (process.env.GCP_AR_OIDC_SERVICE_ACCOUNT || '').trim();
+          if (provider) {
+            if (!/^projects\/[^/]+\/locations\/global\/workloadIdentityPools\/[^/]+\/providers\/[^/]+$/.test(provider)) {
+              throw new Error(
+                'gcp_ar_oidc_workload_identity_provider must be ' +
+                'projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>, got: ' + provider);
+            }
+            const audience = (process.env.GCP_AR_OIDC_AUDIENCE || '').trim() || `https://iam.googleapis.com/${provider}`;
+
+            core.info('Using GitHub OIDC');
+            core.info(`  provider:        ${provider}`);
+            core.info(`  service account: ${serviceAccount || '(none: the federated identity itself)'}`);
+            core.info(`  audience:        ${audience}`);
+
+            if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL) {
+              core.error('gcp_ar_oidc_workload_identity_provider is set, but this job cannot request an OIDC token.');
+              core.info('Add this to the CALLING workflow, at job or workflow level:');
+              core.info('');
+              core.info('  permissions:');
+              core.info('    id-token: write');
+              core.info('    contents: read');
+              core.info('');
+              core.info('A composite action cannot grant it for you.');
+              throw new Error('Missing id-token: write permission in the calling workflow.');
+            }
+
+            const assertion = await core.getIDToken(audience);
+
+            // GitHub's token for a federated one.
+            let federated;
+            try {
+              const res = await postJson('https://sts.googleapis.com/v1/token', {
+                audience: `//iam.googleapis.com/${provider}`,
+                grantType: 'urn:ietf:params:oauth:grant-type:token-exchange',
+                requestedTokenType: 'urn:ietf:params:oauth:token-type:access_token',
+                scope: SCOPE,
+                subjectTokenType: 'urn:ietf:params:oauth:token-type:jwt',
+                subjectToken: assertion,
+              });
+              federated = res.access_token;
+            } catch (e) {
+              // Google's body names the cause: an attribute condition that
+              // rejects this repository or ref, or an audience the provider
+              // does not list. Both are configuration, not transient.
+              throw new Error(
+                `GitHub OIDC exchange failed for provider ${provider}. Check its attribute condition ` +
+                `admits this repository and ref, and that it accepts the audience "${audience}". ${e.message}`);
+            }
+            if (!federated) throw new Error('GitHub OIDC exchange returned no access_token.');
+            core.setSecret(federated);
+
+            if (serviceAccount) {
+              // The federated identity acts as the service account. It needs
+              // roles/iam.workloadIdentityUser on it.
+              try {
+                const res = await postJson(
+                  `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(serviceAccount)}:generateAccessToken`,
+                  { scope: [SCOPE] },
+                  { Authorization: `Bearer ${federated}` });
+                accessToken = res.accessToken;
+              } catch (e) {
+                throw new Error(
+                  `Could not act as ${serviceAccount}. Check the federated identity has ` +
+                  `roles/iam.workloadIdentityUser on that service account. ${e.message}`);
+              }
+              if (!accessToken) throw new Error('generateAccessToken returned no accessToken.');
+              source = `GitHubOIDC as ${serviceAccount}`;
+            } else {
+              accessToken = federated;
+              source = 'GitHubOIDC (federated identity)';
+            }
+          }
+
+          // --- 1) Metadata server (GKE Workload Identity, or a VM's service account) ---
+          if (!accessToken) {
+            core.info('Trying the metadata server');
+            for (const base of ['http://metadata.google.internal', 'http://169.254.169.254']) {
+              const r = await tryFetch(
+                `${base}/computeMetadata/v1/instance/service-accounts/default/token`,
+                { headers: { 'Metadata-Flavor': 'Google' } }, 3000);
+              if (r._err) { core.info(`  ${base}: ${r._err}`); continue; }
+              if (!r.ok)  { core.info(`  ${base}: HTTP ${r.status}`); continue; }
+              const j = await r.json().catch(() => ({}));
+              if (j.access_token) { accessToken = j.access_token; source = 'metadata server'; break; }
+            }
+          }
+
+          if (!accessToken) {
+            throw new Error(
+              'No Google Cloud auth available. Set gcp_ar_oidc_workload_identity_provider (GitHub OIDC), ' +
+              'or run on a runner in Google Cloud whose identity may push to the registry.');
+          }
+          core.setSecret(accessToken);
+
+          // Docker login on the host (BuildKit will reuse these creds)
+          const p = spawnSync('docker', ['login', HOST, '--username', 'oauth2accesstoken', '--password-stdin'], {
+            input: accessToken, stdio: ['pipe','inherit','inherit']
+          });
+          if (p.status) throw new Error(`docker login failed: ${p.status}`);
+          core.info(`✅ Logged in to ${HOST} (${source})`);
 
 
 
@@ -899,28 +1131,38 @@ runs:
       uses: actions/github-script@v9
       env:
         ITEMS:    ${{ steps.normalize.outputs.items }}
-        PROVIDER: ${{ steps.cloud.outputs.provider }}     # aws | azure | unknown
-        PUSH:     ${{ inputs.push }}                      # none | aws | azure | both
+        PROVIDER: ${{ steps.cloud.outputs.provider }}     # aws | azure | gcp | unknown
+        PUSH_AWS:   ${{ steps.env.outputs.push_aws }}
+        PUSH_AZURE: ${{ steps.env.outputs.push_azure }}
+        PUSH_GCP:   ${{ steps.env.outputs.push_gcp }}
         MODE:     ${{ inputs.buildkit_cache_mode }}       # none | min | max
         AWS_REG:  ${{ steps.env.outputs.aws_registry }}
         AZ_REG:   ${{ steps.env.outputs.azure_registry }}
+        GCP_REG:  ${{ steps.env.outputs.gcp_registry }}
       with:
         script: |
           const items = JSON.parse(process.env.ITEMS);
           const provider = (process.env.PROVIDER || 'unknown').toLowerCase();
-          const PUSH = (process.env.PUSH || 'none').toLowerCase();
+          const toAws   = process.env.PUSH_AWS   === 'true';
+          const toAzure = process.env.PUSH_AZURE === 'true';
+          const toGcp   = process.env.PUSH_GCP   === 'true';
+          const pushing = toAws || toAzure || toGcp;      // false for none and file
           const MODE = (process.env.MODE || 'none').toLowerCase();
           const AWS  = process.env.AWS_REG || '';
           const AZ   = process.env.AZ_REG  || '';
+          const GCP  = process.env.GCP_REG || '';
 
           // Choose exactly ONE cache registry
           let cacheCloud = '';
           if (provider === 'aws' || provider === 'azure') {
             cacheCloud = provider;                      // self-hosted, detected cloud
+          } else if (provider === 'gcp' && toGcp) {
+            cacheCloud = 'gcp';                         // self-hosted in Google Cloud, and signed in to its registry
           } else {
             // GH-hosted or blocked IMDS: pick a sensible fallback based on what we're pushing
-            if (PUSH === 'azure' || PUSH === 'both') cacheCloud = 'azure';
-            else if (PUSH === 'aws')                cacheCloud = 'aws';
+            if (toAzure)      cacheCloud = 'azure';
+            else if (toAws)   cacheCloud = 'aws';
+            else if (toGcp)   cacheCloud = 'gcp';
             else cacheCloud = ''; // not pushing anywhere; skip caching
           }
 
@@ -931,9 +1173,10 @@ runs:
 
           const out = items.map(it => {
             let cacheFrom = [], cacheTo = [];
-            if (MODE !== 'none' && PUSH !== 'none') {
+            if (MODE !== 'none' && pushing) {
               if (cacheCloud === 'azure') ({ from: cacheFrom, to: cacheTo } = pick(AZ, it.image_name, MODE));
               if (cacheCloud === 'aws')   ({ from: cacheFrom, to: cacheTo } = pick(AWS, it.image_name, MODE));
+              if (cacheCloud === 'gcp')   ({ from: cacheFrom, to: cacheTo } = pick(GCP, it.image_name, MODE));
             }
             return { ...it, cacheFrom, cacheTo };
           });
@@ -947,9 +1190,14 @@ runs:
       uses: actions/github-script@v9
       env:
         ITEMS:    ${{ steps.enhance.outputs.items }}
-        PUSH:     ${{ inputs.push }}
+        PUSH_AWS:   ${{ steps.env.outputs.push_aws }}
+        PUSH_AZURE: ${{ steps.env.outputs.push_azure }}
+        PUSH_GCP:   ${{ steps.env.outputs.push_gcp }}
+        PUSH_FILE:  ${{ steps.env.outputs.push_file }}
         AWS_REG:  ${{ steps.env.outputs.aws_registry }}
         AZ_REG:   ${{ steps.env.outputs.azure_registry }}
+        GCP_REG:  ${{ steps.env.outputs.gcp_registry }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
         USER_TAG: ${{ inputs.tag }}   # optional; may be empty
       with:
         script: |
@@ -957,9 +1205,14 @@ runs:
           const path = require('path');
 
           const items = JSON.parse(process.env.ITEMS || '[]');
-          const PUSH  = (process.env.PUSH || 'none').toLowerCase();
+          const toAws   = process.env.PUSH_AWS   === 'true';
+          const toAzure = process.env.PUSH_AZURE === 'true';
+          const toGcp   = process.env.PUSH_GCP   === 'true';
+          const toFile  = process.env.PUSH_FILE  === 'true';
+          const pushing = toAws || toAzure || toGcp;
           const AWS   = process.env.AWS_REG || '';
           const AZ    = process.env.AZ_REG  || '';
+          const GCP   = process.env.GCP_REG || '';
           const ROOT  = process.env.GITHUB_WORKSPACE || process.cwd();
           const toPosix = p => p.replace(/\\/g, '/');
           const toRel = (p) => {
@@ -973,15 +1226,27 @@ runs:
           const USER_TAG = process.env.USER_TAG || '';
           const TAGS_TO_USE = USER_TAG ? [RUN_TAG, USER_TAG] : [RUN_TAG];
 
-          const target = {}, targets = [];
+          // push=file: one image file per image, <output_dir>/<image name>.tar,
+          // in the format "docker load" and "crane push" read. A slash in the
+          // image name becomes an underscore in the file name.
+          const outDir = toFile ? toRel((process.env.OUTPUT_DIR || '').trim() || 'image-out') : '';
+          if (toFile) {
+            fs.mkdirSync(path.resolve(ROOT, outDir), { recursive: true });
+            const names = items.map(it => it.image_name.replace(/[^A-Za-z0-9._-]+/g, '_'));
+            const twice = names.find((n, i) => names.indexOf(n) !== i);
+            if (twice) throw new Error(`push=file: two images would be written to ${twice}.tar; give them different names.`);
+          }
+
+          const target = {}, targets = [], images = [];
 
           items.forEach((it, i) => {
             const name = `t${i}`;
             const tags = [];
 
-            if ((PUSH === 'aws' || PUSH === 'both') && AWS) TAGS_TO_USE.forEach(t => tags.push(`${AWS}/${it.image_name}:${t}`));
-            if ((PUSH === 'azure' || PUSH === 'both') && AZ) TAGS_TO_USE.forEach(t => tags.push(`${AZ}/${it.image_name}:${t}`));
-            if (PUSH === 'none' && it.image_name)           TAGS_TO_USE.forEach(t => tags.push(`${it.image_name}:${t}`));
+            if (toAws && AWS)   TAGS_TO_USE.forEach(t => tags.push(`${AWS}/${it.image_name}:${t}`));
+            if (toAzure && AZ)  TAGS_TO_USE.forEach(t => tags.push(`${AZ}/${it.image_name}:${t}`));
+            if (toGcp && GCP)   TAGS_TO_USE.forEach(t => tags.push(`${GCP}/${it.image_name}:${t}`));
+            if (!pushing && it.image_name) TAGS_TO_USE.forEach(t => tags.push(`${it.image_name}:${t}`));
 
             // Make paths relative to $GITHUB_WORKSPACE (no absolute paths in bake.json)
             const ctxInput = it.context || '.';
@@ -998,8 +1263,19 @@ runs:
             if (it.cacheFrom?.length) target[name]['cache-from'] = it.cacheFrom;
             if (it.cacheTo?.length)   target[name]['cache-to']   = it.cacheTo;
 
+            const image = { image_name: it.image_name, tags };
+            if (toFile) {
+              image.file = `${outDir}/${it.image_name.replace(/[^A-Za-z0-9._-]+/g, '_')}.tar`;
+              target[name].output = [`type=docker,dest=${image.file}`];
+            }
+            images.push(image);
+
             targets.push(name);
           });
+
+          core.setOutput('image_tag', RUN_TAG);
+          core.setOutput('images', JSON.stringify(images));
+          core.setOutput('output_dir', outDir);
 
           const bake = { group: { default: { targets } }, target };
           fs.writeFileSync('docker-bake.json', JSON.stringify(bake, null, 2));
@@ -1084,7 +1360,7 @@ runs:
       with:
         source: .
         files: docker-bake.json
-        push: ${{ inputs.push != 'none' }}
+        push: ${{ steps.env.outputs.push_registry == 'true' }}
         set: ${{ steps.convert.outputs.set_lines }}
         # builder: remote-builder
 
